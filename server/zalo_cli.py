@@ -19,7 +19,7 @@ Bẫy cần biết (đều đã dính hoặc suýt dính):
     kết nối thời gian thực (sự kiện `file_done`), mà lệnh CLI chạy một lần không mở kết nối đó, nên trước javis-zalo 1.4.0 nó
     chờ mãi tới khi bị giết ở 120 giây (14/10/2026, gửi file Excel cho nhân sự treo hai lần). Mở kết nối riêng trong CLI cũng
     không được: Zalo giữ một kết nối Web mỗi tài khoản, và MCP đang trực Hộp thư bị đá thì tự thoát. Nên file đi qua tool MCP
-    `zalo_send_file` của chính tiến trình MCP đang giữ kết nối, xem `send_files`. Ảnh vẫn đi CLI như cũ.
+    `zalo_send_file` của chính tiến trình MCP đang giữ kết nối, xem `send_files`. Images also use the live MCP; staged outbox copies are retained.
   - Tốc độ: mỗi lần `npx -y <gói>` mất khoảng 3 giây chỉ để khởi động (đo trên Windows), cộng thêm việc HOME của
     phiên Zalo là thư mục riêng nên trên Linux npx còn có thể tải lại gói vào cache của HOME đó. Nên Javis cài ngầm MỘT bản ghim vào
     thư mục của mình (`install_dir`) và chạy thẳng `node index.js`; chưa cài xong thì vẫn chạy bằng npx như cũ.
@@ -416,46 +416,77 @@ def _old_mcp(why: str) -> bool:
 
 async def send_files(conn_id: str, home: str, thread_id: str, files: List[Path], thread_type: int = 0,
                      caption: str = "") -> Tuple[bool, Any, str]:
-    """Gửi file (không phải ảnh) bằng tool MCP `zalo_send_file` của kết nối `conn_id`. Trả `(ok, dữ liệu, lỗi)` như `run_cli`.
+    """Send attachments through the selected live MCP, retaining all staged data.
 
-    Chép file vào một thư mục con riêng của hộp gửi rồi gọi tool, xong (được hay hỏng) thì xoá thư mục đó. MCP tự bỏ sau 60
-    giây nếu Zalo không xác nhận, và khi đó KHÔNG gửi gì, nên báo lỗi là chắc chắn chưa gửi; chỉ lỗi quá giờ của chính lời gọi
-    MCP (trần 120 giây) mới mang `TIMEOUT_MARK`."""
+    Images retain their 50-item limit, with at most ten attachments per MCP call.
+    Stop after the first failed or uncertain batch; never retry through the CLI.
+    """
     try:
         import zalo_personal_channel
-    except Exception as e:      # noqa: BLE001
-        return False, None, f"không nạp được kênh Zalo ({type(e).__name__})"
+    except Exception as error:
+        return False, None, f"cannot load the Zalo channel ({type(error).__name__})"
     conn = zalo_personal_channel.ket_noi_theo_id(conn_id)
     if not conn:
-        return False, None, f"kết nối Zalo '{conn_id}' không còn bật"
-    box = outbox_dir(home) / uuid.uuid4().hex
+        return False, None, f"Zalo connection '{conn_id}' is no longer enabled"
+    session_home = home_of(conn)
+    if not session_home or not home or Path(home).resolve() != Path(session_home).resolve():
+        return False, None, "Zalo session folder does not match the selected connection"
+    if not str(thread_id or "").strip() or thread_type not in (0, 1):
+        return False, None, "a thread ID and thread type 0 or 1 are required"
+    files = list(files or [])
+    image_flags = [not needs_live_confirm(path) for path in files]
+    if any(image_flags) and not all(image_flags):
+        return False, None, "send images and regular files in separate requests"
+    limit = 50 if files and all(image_flags) else 10
+    if not 1 <= len(files) <= limit:
+        return False, None, f"send between one and {limit} attachments per request"
+    box = outbox_dir(session_home) / uuid.uuid4().hex
     try:
-        try:
-            box.mkdir(parents=True)
-            copied, seen = [], set()
-            for i, f in enumerate(files):
-                name = Path(f).name
-                if name.lower() in seen:            # hai file trùng tên thì Zalo hiện cả hai, đừng để cái sau đè cái trước
-                    name = f"{Path(name).stem} ({i + 1}){Path(name).suffix}"
-                seen.add(name.lower())
-                dst = box / name
-                shutil.copyfile(f, dst)
-                copied.append(str(dst))
-        except OSError as e:
-            return False, None, f"không chép được file vào hộp gửi Zalo ({e})"
-        args = {"threadId": str(thread_id), "threadType": int(thread_type), "paths": copied, "caption": caption or ""}
+        box.mkdir(parents=True)
+        copied, seen = [], set()
+        for source in map(Path, files):
+            name, suffix = source.name, 2
+            while name.casefold() in seen:
+                name = f"{source.stem} ({suffix}){source.suffix}"
+                suffix += 1
+            seen.add(name.casefold())
+            destination = box / name
+            with source.open("rb") as incoming, destination.open("xb") as outgoing:
+                shutil.copyfileobj(incoming, outgoing)
+            copied.append(str(destination))
+    except OSError as error:
+        return False, None, f"cannot stage files in the Zalo outbox ({error}); existing copies were retained"
+
+    receipts, confirmed_ids, confirmed = [], [], 0
+
+    def failure(reason):
+        progress = {"success": False, "sent": confirmed, "messageIds": list(confirmed_ids)}
+        if confirmed:
+            reason = f"partial delivery ({confirmed}/{len(copied)} confirmed); inspect the chat before retrying: {reason}"
+        return False, progress, reason
+
+    for offset in range(0, len(copied), 10):
+        batch = copied[offset:offset + 10]
+        args = {"threadId": str(thread_id), "threadType": int(thread_type), "paths": batch,
+                "caption": (caption or "") if offset == 0 else ""}
         try:
             data = await zalo_personal_channel._goi(conn, SEND_FILE_TOOL, args)
-        except TimeoutError as e:
-            return False, None, f"quá 120 {TIMEOUT_MARK} ({e})"
-        except Exception as e:      # noqa: BLE001 - lỗi nào cũng phải thành câu người đọc hiểu
-            why = re.sub(r"^\s*Error:\s*", "", str(e)).strip() or type(e).__name__
-            if _old_mcp(why):
-                return False, None, ("kết nối Zalo đang chạy bản javis-zalo cũ chưa có tool gửi file. Cập nhật Javis rồi "
-                                     "tắt-bật lại kết nối Zalo ở trang Kết nối (không phải quét QR lại).")
-            return False, None, why
-        if not isinstance(data, dict) or not data.get("success"):
-            return False, None, f"MCP Zalo trả kết quả lạ: {json.dumps(data, ensure_ascii=False)[:200]}"
-        return True, data, ""
-    finally:
-        shutil.rmtree(box, ignore_errors=True)
+        except TimeoutError as error:
+            return failure(f"timeout: quá 120 {TIMEOUT_MARK} ({error}); inspect the chat before retrying; outbox retained")
+        except Exception as error:
+            reason = re.sub(r"^\s*Error:\s*", "", str(error)).strip() or type(error).__name__
+            if _old_mcp(reason):
+                reason = "this Zalo MCP has no file-send tool; update and reconnect it; outbox retained"
+            return failure(reason)
+        if not isinstance(data, dict) or data.get("success") is not True:
+            return failure(f"Zalo MCP did not confirm success: {json.dumps(data, ensure_ascii=False)[:200]}")
+        if data.get("sent", len(batch)) != len(batch):
+            return failure("uncertain delivery: MCP attachment count differs; inspect the chat before retrying")
+        confirmed += len(batch)
+        if isinstance(data.get("messageIds"), list):
+            confirmed_ids.extend(data["messageIds"])
+        receipts.append(data)
+    if len(receipts) == 1:
+        return True, receipts[0], ""
+    return True, {"success": True, "sent": confirmed, "files": [Path(path).name for path in copied],
+                  "messageIds": confirmed_ids}, ""

@@ -396,7 +396,7 @@ async def gui(tk: dict, chat_id: str, text: str, chat_type: str = "private", men
 
 # What `gui` says when it cannot tell whether Zalo took the message: a call that ran out of time, or a styled or
 # tagged send whose answer never came back. Matched in both languages: `gui` answers in the machine's language.
-_UNCERTAIN_SEND = ("không rõ", "timeout", "timed out", "hết giờ")
+_UNCERTAIN_SEND = ("không rõ", "timeout", "timed out", "hết giờ", "partial delivery", "uncertain delivery")
 # A long reply that stopped at part 2 or later: the earlier parts did arrive ("đoạn 2/3: ...", "part 2/3: ...").
 _PART_SENT = re.compile(r"^(?:đoạn|part) (\d+)/\d+:")
 
@@ -619,23 +619,26 @@ async def rename(tk: dict, chat_id: str, name: str, chat_type: str = "private"):
 
 
 async def gui_anh(tk: dict, chat_id: str, paths, chat_type: str = "private"):
-    """Send images the bot asked for (0.84.3), after its text. `(ok, error)`.
+    """Send the bot's attachments through the same live MCP as its text.
 
-    The MCP send tool takes text only, so this goes through the CLI (`msg send-image`) in the session of the signed-in
-    account, like tagging does (`zalo_cli`). `paths` are absolute and already checked by `bot_images.pick`."""
+    The caller has checked attachment paths. Keep sources and staged copies, and
+    do not retry with the CLI when delivery is uncertain.
+    """
+    from pathlib import Path
     import zalo_cli
     import zalo_personal_channel
-    conn = zalo_personal_channel.ket_noi_theo_id(str(tk.get("id") or tk.get("external_id") or ""))
+    connection_id = str(tk.get("id") or tk.get("external_id") or "")
+    conn = zalo_personal_channel.ket_noi_theo_id(connection_id)
     if not conn:
         return False, localefmt.chu("tài khoản Zalo này không còn ở trang Kết nối (hoặc đang tắt)",
                                      "this Zalo account is no longer on the Connections page (or is turned off)")
     home = zalo_cli.home_of(conn)
-    ds = [str(x) for x in (paths or []) if str(x or "").strip()]
-    if not home or not ds:
+    files = [Path(str(x)) for x in (paths or []) if str(x or "").strip()]
+    if not home or not files:
         return False, localefmt.chu("không có ảnh hoặc thư mục phiên để gửi", "no image or session folder to send with")
-    loai = "1" if str(chat_type or "") == "group" else "0"
-    ok, _data, err = await zalo_cli.run_cli({"home": home}, ["msg", "send-image"], [str(chat_id)] + ds, ["-t", loai])
-    return (True, "") if ok else (False, str(err or "")[:300])
+    thread_type = 1 if str(chat_type or "") == "group" else 0
+    ok, _data, error = await zalo_cli.send_files(connection_id, home, str(chat_id), files, thread_type)
+    return (True, "") if ok else (False, str(error or "")[:300])
 
 
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
